@@ -1,0 +1,31 @@
+[package]
+name = "rrvpn"
+version = "0.1.0"
+description = "VLESS + REALITY + Vision server"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+bytes = "1.12.2"
+getrandom = "0.4.4"
+h2 = "0.4"
+http = "1"
+libc = "0.2.192"
+ml-kem = "0.3.8"
+qrcode = { version = "0.15.0", default-features = false }
+ring = "0.17.14"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal"] }
+toml = "1.2.3"
+webpki-roots = "1.0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
