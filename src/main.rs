@@ -1,3 +1,4 @@
+mod client;
 mod config;
 mod hello;
 mod net;
@@ -8,6 +9,7 @@ mod server;
 mod stream;
 mod tls13;
 mod udp;
+mod upstream;
 mod vision;
 mod vless;
 mod xhttp;
@@ -39,9 +41,12 @@ const USAGE: &str = "rrvpn - VLESS + REALITY + Vision server
 
   rrvpn run      [-c FILE] [-v]        start the server
   rrvpn init     --sni DOMAIN --address IP [--address IP6] [--dest HOST:PORT]
-                 [--port 443] [-c FILE] [--force]
+                 [--port 443] [--upstream LINK] [-c FILE] [--force]
   rrvpn set      [--sni DOMAIN] [--dest HOST:PORT] [--port N] [--address IP]...
                  change settings, keeping keys and users
+  rrvpn set      --upstream LINK | --direct
+                 cascade: send all traffic through another server, or stop
+  rrvpn test-upstream [-c FILE]        is the next server of the cascade working?
   rrvpn links    [-c FILE] [--qr]      print client links
   rrvpn adduser  NAME [-c FILE]        add a user (restart the service after)
   rrvpn deluser  NAME [-c FILE]        remove a user
@@ -95,6 +100,7 @@ fn init(mut args: Args, path: &str) -> Result<()> {
     let dest = args.value("--dest")?.unwrap_or_else(|| format!("{sni}:443"));
     let port: u16 = args.value("--port")?.map(|p| p.parse()).transpose()?.unwrap_or(443);
     let addresses = take_addresses(&mut args)?;
+    let upstream = take_upstream(&mut args)?.unwrap_or_default();
     let force = args.flag("--force");
     args.done()?;
     if addresses.is_empty() {
@@ -113,6 +119,7 @@ fn init(mut args: Args, path: &str) -> Result<()> {
         block_private: true,
         blocked_ports: vec![25],
         addresses,
+        upstream,
         fingerprint: "firefox".into(),
         xhttp_path: format!("/{}/", config::new_short_id()?),
         users: vec![User {
@@ -142,8 +149,36 @@ fn set(mut args: Args, path: &str) -> Result<()> {
     if !addresses.is_empty() {
         cfg.addresses = addresses;
     }
+    if let Some(upstream) = take_upstream(&mut args)? {
+        cfg.upstream = upstream;
+    }
+    if args.flag("--direct") {
+        cfg.upstream.clear();
+    }
     args.done()?;
     cfg.save(path)
+}
+
+/// `--upstream LINK`, checked for usability right away.
+fn take_upstream(args: &mut Args) -> Result<Option<String>> {
+    let Some(link) = args.value("--upstream")? else {
+        return Ok(None);
+    };
+    upstream::Upstream::new(&link).context("--upstream")?;
+    Ok(Some(link))
+}
+
+/// Is the next server of the cascade reachable, and does it reach the net?
+fn test_upstream(path: &str) -> Result<()> {
+    let cfg = Config::load(path)?;
+    if cfg.upstream.is_empty() {
+        bail!("no upstream configured");
+    }
+    let upstream = upstream::Upstream::new(&cfg.upstream)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let elapsed = runtime.block_on(upstream.test())?;
+    println!("upstream works, round trip {}ms", elapsed.as_millis());
+    Ok(())
 }
 
 fn take_addresses(args: &mut Args) -> Result<Vec<String>> {
@@ -190,6 +225,10 @@ fn run_cli() -> Result<()> {
         }
         "init" => init(args, &path),
         "set" => set(args, &path),
+        "test-upstream" => {
+            args.done()?;
+            test_upstream(&path)
+        }
         "links" => {
             let qr = args.flag("--qr");
             args.done()?;

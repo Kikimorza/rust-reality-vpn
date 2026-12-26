@@ -7,6 +7,9 @@
 #   --port N          listening port (default 443)
 #   --sni DOMAIN      site to imitate (default: the fastest suitable one)
 #   --address IP      public address for client links (repeatable, default: detected)
+#   --upstream 'LINK' cascade: forward everything to another rrvpn server, given
+#                     by its ...-xhttp-... link (keep the quotes)
+#   --direct          leave the cascade, connect to the internet directly again
 #   --uninstall       remove the server
 # Running it again upgrades the binary and keeps keys and users.
 set -euo pipefail
@@ -164,14 +167,16 @@ open_firewall() {
 }
 
 main() {
-  local port="" sni="" addresses=() remove=0
+  local port="" sni="" addresses=() remove=0 upstream="" direct=0
   while [[ $# -gt 0 ]]; do
     case $1 in
       --port) port=${2:?}; shift 2 ;;
       --sni) sni=${2:?}; shift 2 ;;
       --address) addresses+=("${2:?}"); shift 2 ;;
+      --upstream) upstream=${2:?}; shift 2 ;;
+      --direct) direct=1; shift ;;
       --uninstall) remove=1; shift ;;
-      *) die "неизвестный параметр $1" ;;
+      *) die "неизвестный параметр $1 (ссылку после --upstream берите в одинарные кавычки)" ;;
     esac
   done
   [[ $EUID -eq 0 ]] || die "запустите через sudo"
@@ -179,6 +184,10 @@ main() {
   if [[ $remove == 1 ]]; then
     uninstall
     return
+  fi
+  [[ -z $upstream || $direct == 0 ]] || die "укажите что-то одно: --upstream или --direct"
+  if [[ -n $upstream && ! ($upstream == vless://*type=xhttp*) ]]; then
+    die "--upstream: нужна ссылка …-xhttp-… выходного сервера целиком, в одинарных кавычках"
   fi
   [[ -z $port || ($port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535) ]] || die "неверный порт"
   if ! command -v curl >/dev/null; then
@@ -194,6 +203,9 @@ main() {
 
   say "Устанавливаю rrvpn"
   fetch_binary
+  if [[ -n $upstream ]] && ! grep -q -- '--upstream' <<<"$("$TMP/rrvpn" help)"; then
+    die "эта версия бинарника не умеет каскад"
+  fi
   install -m 755 "$TMP/rrvpn" "$BIN.new"
   mv -f "$BIN.new" "$BIN"
   id rrvpn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin rrvpn
@@ -214,6 +226,13 @@ main() {
       "$BIN" set "${changes[@]}" -c "$CONF"
       say "Настройки изменены: импортируйте новые ссылки в клиентах"
     fi
+    # Cascade settings do not affect client links.
+    if [[ -n $upstream ]]; then
+      "$BIN" set --upstream "$upstream" -c "$CONF"
+    elif [[ $direct == 1 ]]; then
+      "$BIN" set --direct -c "$CONF"
+      say "Каскад отключён: сервер выходит в интернет напрямую"
+    fi
   else
     if [[ -z $sni ]]; then
       say "Подбираю сайт для маскировки"
@@ -233,6 +252,7 @@ main() {
     fi
     local args=() a
     for a in "${addresses[@]}"; do args+=(--address "$a"); done
+    [[ -n $upstream ]] && args+=(--upstream "$upstream")
     "$BIN" init --sni "$sni" --port "${port:-443}" "${args[@]}" -c "$CONF" >/dev/null
   fi
   chown root:rrvpn "$CONF"
@@ -250,6 +270,17 @@ main() {
   fi
   port=$(sed -n 's/^listen = ".*:\([0-9]*\)"$/\1/p' "$CONF")
   open_firewall "$port"
+
+  if grep -q '^upstream = ' "$CONF"; then
+    say "Каскад: проверяю выход через второй сервер"
+    if "$BIN" test-upstream -c "$CONF"; then
+      say "Это входной сервер: сайты будут видеть IP выходного"
+    else
+      warn "выходной сервер не отвечает, VPN не заработает, пока это не исправлено."
+      warn "Проверьте, что на нём запущен rrvpn и открыт порт, ссылка скопирована целиком"
+      warn "и пользователь из неё добавлен (после adduser нужен systemctl restart rrvpn)."
+    fi
+  fi
 
   say "Готово. Импортируйте любую ссылку в v2rayN / v2rayNG / Hiddify:"
   "$BIN" links -c "$CONF"

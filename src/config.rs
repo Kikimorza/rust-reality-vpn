@@ -40,6 +40,9 @@ pub struct Config {
     /// Path of the XHTTP transport; empty disables it.
     #[serde(default)]
     pub xhttp_path: String,
+    /// `vless://` XHTTP link of the exit server; empty to connect directly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
     pub users: Vec<User>,
 }
 

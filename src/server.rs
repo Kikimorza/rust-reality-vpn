@@ -4,6 +4,7 @@ use crate::config::{self, Config};
 use crate::net::{Policy, Target};
 use crate::reality::{Reality, Session};
 use crate::stream::{Reader, Writer};
+use crate::upstream::Upstream;
 use crate::{relay, udp, vless, xhttp};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -19,6 +20,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 pub struct Server {
+    pub upstream: Option<Upstream>,
     pub xhttp_path: String,
     reality: Reality,
     users: HashSet<[u8; 16]>,
@@ -81,6 +83,10 @@ impl Server {
         }
         Ok(Self {
             xhttp_path: cfg.xhttp_path.clone(),
+            upstream: match cfg.upstream.as_str() {
+                "" => None,
+                link => Some(Upstream::new(link).context("upstream link")?),
+            },
             reality: Reality::new(
                 config::parse_key(&cfg.private_key)?,
                 cfg.dest.clone(),
@@ -123,15 +129,29 @@ impl Server {
             [] => false,
             other => bail!("unsupported flow {}", String::from_utf8_lossy(other)),
         };
-        if vision && request.command == vless::CMD_TCP {
+        if request.command == vless::CMD_TCP && !vision {
+            bail!("client must use flow xtls-rprx-vision");
+        }
+        if let Some(upstream) = &self.upstream {
+            // Cascade: everything, UDP included, travels on unchanged.
+            if vision && request.command == vless::CMD_UDP {
+                bail!("unsupported command");
+            }
+            let remote = upstream.open(request.command, request.target.as_ref()).await?;
             let Reader::Tls(reader) = reader else {
                 bail!("Vision needs raw TCP")
             };
-            let remote = self.dial(request.target).await?;
-            return relay::vision_tcp(Session { reader, writer }, remote, request.uuid, early).await;
+            if vision {
+                return relay::vision(Session { reader, writer }, remote, request.uuid, early).await;
+            }
+            return relay::plain(Reader::Tls(reader), Writer::Tls(writer), remote, early).await;
         }
         if request.command == vless::CMD_TCP {
-            bail!("client must use flow xtls-rprx-vision");
+            let Reader::Tls(reader) = reader else {
+                bail!("Vision needs raw TCP")
+            };
+            let remote = self.dial(request.target).await?.into();
+            return relay::vision(Session { reader, writer }, remote, request.uuid, early).await;
         }
         self.udp(reader, Writer::Tls(writer), request, early, vision).await
     }

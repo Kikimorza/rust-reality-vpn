@@ -3,10 +3,12 @@
 //! itself TLS 1.3.
 
 use crate::tls13::{CT_ALERT, CT_APPDATA, Crypter, MAX_CIPHERTEXT, MAX_PLAINTEXT};
+use crate::upstream::Tunnel;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use std::future::poll_fn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 const READ_CHUNK: usize = 32 * 1024;
@@ -154,6 +156,10 @@ pub enum Reader {
     Tls(TlsReader),
     /// One HTTP/2 request body (XHTTP) and the chunk last handed out.
     H2(h2::RecvStream, Bytes),
+    /// The destination itself, and the read buffer.
+    Tcp(OwnedReadHalf, Vec<u8>),
+    /// A stream through the next server of a cascade.
+    Tunnel(Box<Tunnel>),
 }
 
 impl Reader {
@@ -170,6 +176,12 @@ impl Reader {
                     return Ok(Some(current));
                 }
             },
+            Reader::Tcp(rd, buf) => {
+                buf.resize(32 * 1024, 0);
+                let n = rd.read(buf).await?;
+                Ok((n > 0).then_some(&buf[..n]))
+            }
+            Reader::Tunnel(t) => t.read().await,
         }
     }
 }
@@ -178,6 +190,7 @@ pub enum Writer {
     Tls(TlsWriter),
     /// One HTTP/2 response body (XHTTP).
     H2(h2::SendStream<Bytes>),
+    Tcp(OwnedWriteHalf),
 }
 
 impl Writer {
@@ -195,6 +208,14 @@ impl Writer {
                 }
                 Ok(())
             }
+            Writer::Tcp(wr) => Ok(wr.write_all(data).await?),
+        }
+    }
+
+    pub fn tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Writer::Tcp(wr) => Some(wr.as_ref()),
+            _ => None,
         }
     }
 
@@ -202,7 +223,7 @@ impl Writer {
     pub async fn write_records(&mut self, blocks: &[Vec<u8>]) -> Result<()> {
         match self {
             Writer::Tls(w) => w.write_records(blocks).await,
-            Writer::H2(_) => self.write(&blocks.concat()).await,
+            _ => self.write(&blocks.concat()).await,
         }
     }
 
@@ -210,6 +231,7 @@ impl Writer {
         match self {
             Writer::Tls(w) => w.close_notify().await,
             Writer::H2(stream) => Ok(stream.send_data(Bytes::new(), true)?),
+            Writer::Tcp(wr) => Ok(wr.shutdown().await?),
         }
     }
 }

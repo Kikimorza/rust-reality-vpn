@@ -33,6 +33,8 @@ jobs:
           tar xzf sing-box.tar.gz --strip-components=1
       - name: End-to-end (IPv4 and IPv6)
         run: python3 tests/e2e.py target/release/rrvpn "$RUNNER_TEMP/clients/xray" "$RUNNER_TEMP/clients/sing-box"
+      - name: Cascade of two servers
+        run: python3 tests/cascade.py target/release/rrvpn "$RUNNER_TEMP/clients/xray"
 
   build:
     strategy:
@@ -77,6 +79,19 @@ jobs:
           echo "$XRAY_SHA256  xray.zip" | sha256sum -c
           unzip -q xray.zip xray
           sudo bash tests/installed.sh "$PWD/xray"
+      - name: Turn the installed server into the entry of a cascade
+        run: |
+          bin="$PWD/dist/rrvpn-linux-amd64"
+          "$bin" init --sni addons.mozilla.org --address 127.0.0.1 --port 8444 -c "$RUNNER_TEMP/exit.toml"
+          "$bin" run -c "$RUNNER_TEMP/exit.toml" -v > "$RUNNER_TEMP/exit.log" 2>&1 &
+          sleep 5
+          link=$("$bin" links -c "$RUNNER_TEMP/exit.toml" | grep 'xhttp-ipv4')
+          sudo RRVPN_BINARY="$bin" bash install.sh --upstream "$link"
+          sudo rrvpn test-upstream
+          sudo bash tests/installed.sh "$PWD/xray"
+          grep -q 'tcp ' "$RUNNER_TEMP/exit.log"   # the traffic really went through the exit
+          sudo bash install.sh --direct
+          ! sudo grep -q '^upstream' /etc/rrvpn/config.toml
       - name: Upgrade keeps the keys, uninstall removes everything
         run: |
           before=$(sudo rrvpn links)

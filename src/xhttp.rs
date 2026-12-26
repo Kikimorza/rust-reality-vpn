@@ -25,7 +25,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const PADDING: std::ops::RangeInclusive<usize> = 100..=1000;
 
 /// Moves bytes between the TLS session and the pipe HTTP/2 runs over.
-async fn pump(mut reader: TlsReader, mut writer: TlsWriter, pipe: DuplexStream, first: Vec<u8>) -> Result<()> {
+pub async fn pump(mut reader: TlsReader, mut writer: TlsWriter, pipe: DuplexStream, first: Vec<u8>) -> Result<()> {
     let (mut from_h2, mut to_h2) = tokio::io::split(pipe);
     let inbound = async {
         to_h2.write_all(&first).await?;
@@ -138,9 +138,12 @@ async fn handle(server: Arc<Server>, request: Request<RecvStream>, mut respond: 
     if !request.flow.is_empty() {
         bail!("XHTTP clients must leave the flow empty");
     }
-    if request.command == vless::CMD_TCP {
-        let remote = server.dial(request.target).await?;
-        relay::plain_tcp(reader, writer, remote, early).await
+    if let Some(upstream) = &server.upstream {
+        let remote = upstream.open(request.command, request.target.as_ref()).await?;
+        relay::plain(reader, writer, remote, early).await
+    } else if request.command == vless::CMD_TCP {
+        let remote = server.dial(request.target).await?.into();
+        relay::plain(reader, writer, remote, early).await
     } else {
         server.udp(reader, writer, request, early, false).await
     }

@@ -10,8 +10,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedWriteHalf;
 
 const PIPE_SIZE: libc::c_int = 128 * 1024;
 /// Kernels budget pipe memory per user, so idle connections give theirs back.
@@ -161,10 +162,69 @@ pub async fn splice_both(a: TcpStream, b: TcpStream, idle: Duration) -> io::Resu
     }
 }
 
-/// Relays one TCP stream of a Vision client.
-pub async fn vision_tcp(session: Session, target: TcpStream, uuid: [u8; 16], early: Vec<u8>) -> Result<()> {
+/// Where a client's stream goes.
+pub struct Remote {
+    pub reader: Reader,
+    pub writer: Writer,
+}
+
+impl From<TcpStream> for Remote {
+    fn from(stream: TcpStream) -> Self {
+        let (rd, wr) = stream.into_split();
+        Self {
+            reader: Reader::Tcp(rd, Vec::new()),
+            writer: Writer::Tcp(wr),
+        }
+    }
+}
+
+/// Copies plain bytes until EOF and passes the half-close on; uses `splice`
+/// when the other side is a socket too.
+async fn copy_to_remote(client: &TcpStream, remote: &mut Writer, activity: &Activity) -> Result<()> {
+    if let Some(socket) = remote.tcp() {
+        splice(client, socket, activity).await?;
+        return Ok(());
+    }
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        client.readable().await?;
+        match client.try_read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                remote.write(&buf[..n]).await?;
+                activity.touch();
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    remote.close().await?;
+    activity.half_close();
+    Ok(())
+}
+
+async fn copy_to_client(remote: &mut Reader, client: &mut OwnedWriteHalf, activity: &Activity) -> Result<()> {
+    if let Reader::Tcp(socket, buf) = remote {
+        *buf = Vec::new(); // not needed any more
+        splice(socket.as_ref(), client.as_ref(), activity).await?;
+        return Ok(());
+    }
+    while let Some(data) = remote.read().await? {
+        client.write_all(data).await?;
+        activity.touch();
+    }
+    client.shutdown().await?;
+    activity.half_close();
+    Ok(())
+}
+
+/// Relays one stream of a Vision client.
+pub async fn vision(session: Session, remote: Remote, uuid: [u8; 16], early: Vec<u8>) -> Result<()> {
     let Session { mut reader, mut writer } = session;
-    let (mut target_rd, mut target_wr) = target.into_split();
+    let Remote {
+        reader: mut remote_rd,
+        writer: mut remote_wr,
+    } = remote;
     let filter = Mutex::new(TlsFilter::default());
     let inspect = |data: &[u8]| filter.lock().unwrap_or_else(|e| e.into_inner()).inspect(data);
     let activity = Activity::new();
@@ -176,7 +236,7 @@ pub async fn vision_tcp(session: Session, target: TcpStream, uuid: [u8; 16], ear
         loop {
             if !out.is_empty() {
                 inspect(&out);
-                target_wr.write_all(&out).await?;
+                remote_wr.write(&out).await?;
                 out.clear();
                 activity.touch();
             }
@@ -186,30 +246,25 @@ pub async fn vision_tcp(session: Session, target: TcpStream, uuid: [u8; 16], ear
             match reader.read().await? {
                 Some(data) => phase = unpadder.feed(data, &mut out),
                 None => {
-                    target_wr.shutdown().await?;
+                    remote_wr.close().await?;
                     activity.half_close();
                     return anyhow::Ok(());
                 }
             }
         }
         let (leftover, client_rd) = reader.into_raw();
-        target_wr.write_all(&leftover).await?;
-        splice(client_rd.as_ref(), target_wr.as_ref(), &activity).await?;
-        Ok(())
+        if !leftover.is_empty() {
+            remote_wr.write(&leftover).await?;
+        }
+        copy_to_remote(client_rd.as_ref(), &mut remote_wr, &activity).await
     };
 
     let down = async {
         let mut padder = Padder::new(uuid);
         // VLESS response header, sent together with the first data.
         let mut header: &[u8] = &[0, 0];
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            let n = target_rd.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
+        while let Some(data) = remote_rd.read().await? {
             activity.touch();
-            let data = &buf[..n];
             inspect(data);
             if padder.is_active() {
                 let mut padded = {
@@ -224,8 +279,7 @@ pub async fn vision_tcp(session: Session, target: TcpStream, uuid: [u8; 16], ear
                 if let Some(from) = padded.direct_from {
                     let mut client_wr = writer.into_raw();
                     client_wr.write_all(&data[from..]).await?;
-                    drop(buf);
-                    splice(target_rd.as_ref(), client_wr.as_ref(), &activity).await?;
+                    copy_to_client(&mut remote_rd, &mut client_wr, &activity).await?;
                     // Keep the socket open until the uplink finishes too.
                     return anyhow::Ok(Some(client_wr));
                 }
@@ -247,31 +301,31 @@ pub async fn vision_tcp(session: Session, target: TcpStream, uuid: [u8; 16], ear
     }
 }
 
-/// Relays one TCP stream without Vision (XHTTP requests).
-pub async fn plain_tcp(mut reader: Reader, mut writer: Writer, target: TcpStream, early: Vec<u8>) -> Result<()> {
-    let (mut target_rd, mut target_wr) = target.into_split();
+/// Relays one stream without Vision.
+pub async fn plain(mut reader: Reader, mut writer: Writer, remote: Remote, early: Vec<u8>) -> Result<()> {
+    let Remote {
+        reader: mut remote_rd,
+        writer: mut remote_wr,
+    } = remote;
     let activity = Activity::new();
 
     let up = async {
-        target_wr.write_all(&early).await?;
+        if !early.is_empty() {
+            remote_wr.write(&early).await?;
+        }
         while let Some(data) = reader.read().await? {
-            target_wr.write_all(data).await?;
+            remote_wr.write(data).await?;
             activity.touch();
         }
-        target_wr.shutdown().await?;
+        remote_wr.close().await?;
         activity.half_close();
         anyhow::Ok(())
     };
     let down = async {
         // VLESS response header.
         writer.write(&[0, 0]).await?;
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            let n = target_rd.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            writer.write(&buf[..n]).await?;
+        while let Some(data) = remote_rd.read().await? {
+            writer.write(data).await?;
             activity.touch();
         }
         writer.close().await?;

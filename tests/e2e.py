@@ -315,10 +315,11 @@ def main():
         p.kill()
 
 
-try:
-    main()
-finally:
-    for p in procs:
-        p.kill()
-    print(f"logs: {WORK}")
-sys.exit(1 if failures else 0)
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        for p in procs:
+            p.kill()
+        print(f"logs: {WORK}")
+    sys.exit(1 if failures else 0)
