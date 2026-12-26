@@ -90,7 +90,7 @@ jobs:
           sudo rrvpn test-upstream
           sudo bash tests/installed.sh "$PWD/xray"
           grep -q 'tcp ' "$RUNNER_TEMP/exit.log"   # the traffic really went through the exit
-          sudo bash install.sh --direct
+          sudo RRVPN_BINARY="$bin" bash install.sh --direct
           ! sudo grep -q '^upstream' /etc/rrvpn/config.toml
       - name: Upgrade keeps the keys, uninstall removes everything
         run: |
